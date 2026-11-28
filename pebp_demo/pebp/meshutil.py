@@ -147,11 +147,15 @@ def path_frames(path: np.ndarray):
 
 
 def sweep_tube(path: np.ndarray, widths: np.ndarray, thicknesses: np.ndarray,
-               n_round: int = 5, round_tip_mm: float = 0.0) -> trimesh.Trimesh:
+               n_round: int = 5, round_tip_mm: float = 0.0, corner_r: float | None = None) -> trimesh.Trimesh:
     """Sweep a rounded-rectangle cross-section along a 3D path.
 
     Width is along global x (transverse); thickness is along the path's sagittal normal.
     Both may vary per ring. With round_tip_mm > 0 the last rings shrink to a rounded tip.
+    corner_r: corner radius, capped at half the width and half the thickness, so the section is exactly
+    width x thickness. Not given, the corners are half the thickness (the section's ends are semicircles),
+    and where the width is under the thickness the section is a circle of diameter `thickness`, wider than
+    asked: fine for the batons, which are always wider than thick, not for a narrow, deep cut.
     Returns a watertight tube.
     """
     path = np.asarray(path, dtype=float)
@@ -172,13 +176,18 @@ def sweep_tube(path: np.ndarray, widths: np.ndarray, thicknesses: np.ndarray,
     prof = []
     for ci, (cu, cv) in enumerate([(1, 1), (-1, 1), (-1, -1), (1, -1)]):
         start = ci * np.pi / 2
-        for t in np.linspace(start, start + np.pi / 2, k, endpoint=False):
+        # with corner_r each arc includes its end, so the sides are straight and the section exactly width x thickness
+        for t in np.linspace(start, start + np.pi / 2, k, endpoint=corner_r is not None):
             prof.append((cu, cv, np.cos(t), np.sin(t)))
     rings = []
     for i in range(m):
-        r = thicknesses[i] / 2.0
-        hw = max(widths[i] / 2.0 - r, 0.0)
-        ring = [path[i] + (cu * hw + r * c) * xhat + (r * s) * nv[i] for cu, cv, c, s in prof]
+        if corner_r is None:
+            r = thicknesses[i] / 2.0
+            hw, ht = max(widths[i] / 2.0 - r, 0.0), 0.0
+        else:
+            r = min(corner_r, 0.999 * widths[i] / 2.0, 0.999 * thicknesses[i] / 2.0)   # keeps straight sides, no coincident points
+            hw, ht = widths[i] / 2.0 - r, thicknesses[i] / 2.0 - r
+        ring = [path[i] + (cu * hw + r * c) * xhat + (cv * ht + r * s) * nv[i] for cu, cv, c, s in prof]
         rings.append(np.array(ring))
     rings = np.array(rings)
     P = rings.shape[1]
@@ -234,6 +243,32 @@ def extrude_clean(poly: Polygon, height: float) -> trimesh.Trimesh:
     return trimesh.creation.extrude_polygon(clean_polygon(poly), height)
 
 
+# A cutter laid exactly along the surface it cuts puts some of its vertices on, or a float32 hair off,
+# that surface. The Manifold boolean then returns a pinched mesh: watertight in memory through its vertex
+# indices, with pairs of vertices at the same point. STL keeps no indices, so on reload those vertices weld
+# and edges end up shared by four faces. It showed on the flat faces of the no-cleft Tübingen extension
+# (number dimples, wire groove) and where the tissue clip runs along the plate's fitting surface. Such
+# cutters are moved off the surface they would sit on (see reloads_watertight): the dimples and the groove
+# by CUTTER_CLEARANCE_MM and grown by as much, so their depth is kept; the tissue clip by
+# TISSUE_CLIP_CLEARANCE_MM, small enough that the plate's fitting surface does not change in practice.
+# Either is many times the float32 spacing at these coordinates (about 2e-6 mm at 20 mm).
+CUTTER_CLEARANCE_MM = 0.05
+TISSUE_CLIP_CLEARANCE_MM = 0.005
+
+
+def reloads_watertight(mesh: trimesh.Trimesh) -> bool:
+    """True if the mesh is still one closed solid after a round trip through binary STL.
+
+    STL stores loose triangles in float32, so a reader welds vertices by position. A boolean can return
+    a mesh that is watertight only through its vertex indices (two vertices at the same point, kept
+    apart); it passes `is_watertight` in memory and fails once written and read back."""
+    import io
+    if not mesh.is_watertight:
+        return False
+    back = trimesh.load(io.BytesIO(mesh.export(file_type="stl")), file_type="stl")
+    return bool(back.is_watertight)
+
+
 SLIVER_MM3 = 0.01
 
 
@@ -274,6 +309,55 @@ def manifold_boolean(op: str, meshes) -> trimesh.Trimesh:
         raise ValueError(op)
     o = r.to_mesh()
     return trimesh.Trimesh(vertices=o.vert_properties, faces=o.tri_verts, process=False)
+
+
+UNPINCH_MM = 1e-3
+UNPINCH_NEAR_MM = 1e-4
+
+
+def unpinch(mesh: trimesh.Trimesh, eps: float = UNPINCH_MM) -> trimesh.Trimesh:
+    """Separate vertices that sit at (or within 0.1 µm of) the same point but are different vertices.
+
+    Manifold returns a mesh pinched like this where two parts of the solid touch along an edge or at a
+    point (pieces built on the same parting surface, a cutter grazing a face). It is watertight through
+    its vertex indices, but STL keeps no indices: a reader welds the copies and the touching edges end up
+    shared by four faces, so the file does not reload as one closed solid (see reloads_watertight). Each
+    copy is moved `eps` (1 µm, far below print resolution and about 250 float32 steps at 50 mm) into its
+    own side of the solid (against its own vertex normal, and toward its own fan of faces), which opens the
+    contact without changing anything a printer can see. Meshes without such vertices are returned unchanged.
+
+    Apply it to a mesh on its way to a file, not inside a construction: where two solids only touch, their
+    intersection is a flat zero-volume sheet, and moving its vertices would give it a false volume (the
+    mold's demold check measures exactly such overlaps)."""
+    if len(mesh.vertices) == 0:
+        return mesh
+    from scipy.spatial import cKDTree
+    # closer than UNPINCH_NEAR_MM counts as the same point: a rotation or translation before export (the
+    # mold is written in pour orientation) can round two such vertices onto one float32 value
+    pairs = cKDTree(mesh.vertices).query_pairs(UNPINCH_NEAR_MM, output_type="ndarray")
+    if len(pairs) == 0:
+        return mesh
+    dup = np.unique(pairs.ravel())
+    v = np.array(mesh.vertices, dtype=np.float64)
+    # area-weighted normals from each vertex's own faces (the copies have separate fans)
+    fn = np.cross(v[mesh.faces[:, 1]] - v[mesh.faces[:, 0]], v[mesh.faces[:, 2]] - v[mesh.faces[:, 0]])
+    vn = np.zeros_like(v)
+    for k in range(3):
+        np.add.at(vn, mesh.faces[:, k], fn)
+    # and toward the middle of each copy's own fan, which differs between copies even where their normals
+    # agree (a sheet folded flat onto itself)
+    fc = v[mesh.faces].mean(axis=1)
+    cs = np.zeros_like(v); cnt = np.zeros(len(v))
+    for k in range(3):
+        np.add.at(cs, mesh.faces[:, k], fc); np.add.at(cnt, mesh.faces[:, k], 1.0)
+    d = np.zeros((len(dup), 3))
+    for vec in (-vn[dup], cs[dup] / np.maximum(cnt[dup], 1.0)[:, None] - v[dup]):
+        ln = np.linalg.norm(vec, axis=1)
+        d[ln > 0] += vec[ln > 0] / ln[ln > 0, None]
+    ln = np.linalg.norm(d, axis=1)
+    ok = ln > 0
+    v[dup[ok]] += eps * d[ok] / ln[ok, None]
+    return trimesh.Trimesh(vertices=v, faces=mesh.faces, process=False)
 
 
 def boolean_union(a: trimesh.Trimesh, b: trimesh.Trimesh) -> trimesh.Trimesh:

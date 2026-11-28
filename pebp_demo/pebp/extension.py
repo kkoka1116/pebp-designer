@@ -7,7 +7,8 @@ from pathlib import Path
 import numpy as np
 import trimesh
 
-from .meshutil import sweep_tube, path_frames, boolean_union, boolean_difference, manifold_boolean
+from .runtime import REPO_ROOT
+from .meshutil import CUTTER_CLEARANCE_MM, sweep_tube, path_frames, boolean_union, boolean_difference, manifold_boolean
 
 
 @dataclass
@@ -87,9 +88,10 @@ def build_extension(p: ExtensionParams, border_y: float, z_mid: float) -> tuple[
 
 
 def marker_centres(mesh: trimesh.Trimesh, path: np.ndarray, number: int, p: ExtensionParams,
-                   border_y: float) -> list[np.ndarray]:
+                   border_y: float, lift: float = 0.0) -> list[np.ndarray]:
     """Points on the inferior (tongue-side) face of the cleft section, one per prototype number.
-    Found on the actual surface, so they work for the published STL as well as the parametric baton."""
+    Found on the actual surface, so they work for the published STL as well as the parametric baton.
+    `lift` moves each point that far out of the surface, along the direction it was found in."""
     from .meshutil import surface_point
     T, nv = path_frames(path)
     out = []
@@ -97,7 +99,8 @@ def marker_centres(mesh: trimesh.Trimesh, path: np.ndarray, number: int, p: Exte
         y = border_y + p.ap_offset - 3.0 - 2.2 * k
         i = int(np.argmin(np.abs(path[:, 1] - y)))
         sp = surface_point(mesh, path[i], T[i], -nv[i])
-        out.append(sp if sp is not None else path[i] - nv[i] * (p.thickness / 2.0))
+        sp = sp if sp is not None else path[i] - nv[i] * (p.thickness / 2.0)
+        out.append(sp - lift * nv[i])
     return out
 
 
@@ -105,8 +108,8 @@ def engrave_number(mesh: trimesh.Trimesh, path: np.ndarray, number: int, p: Exte
                    border_y: float) -> trimesh.Trimesh:
     """Engrave `number` dimples on the inferior face of the cleft section (visible under endoscopy)."""
     out = mesh
-    for centre in marker_centres(mesh, path, number, p, border_y):
-        sph = trimesh.creation.icosphere(subdivisions=2, radius=0.8)
+    for centre in marker_centres(mesh, path, number, p, border_y, lift=CUTTER_CLEARANCE_MM):
+        sph = trimesh.creation.icosphere(subdivisions=2, radius=0.8 + CUTTER_CLEARANCE_MM)   # still 0.8 mm deep
         sph.apply_translation(centre)
         out = boolean_difference(out, sph)
     return out
@@ -132,26 +135,73 @@ def cut_wire_groove(mesh: trimesh.Trimesh, path: np.ndarray, p: ExtensionParams,
     past = st > s[-1]                                   # the actual tip can sit a little past the centreline's end
     pts[past] = path[-1] + (st[past] - s[-1])[:, None] * t_end
     T, N = path_frames(pts)
-    g, d = [], []
+    g, d, up, tg = [], [], [], []
     for c, t, n in zip(pts, T, N):
         outer = surface_point(mesh, c, t, n)
         inner = surface_point(mesh, c, t, -n)
         if outer is None or inner is None:
             continue
-        g.append(outer); d.append(min(depth, 0.45 * float(np.linalg.norm(outer - inner))))
-    g, d = np.array(g), np.array(d)
-    cutter = sweep_tube(g, np.full(len(g), width), 2 * d, n_round=2)
+        g.append(outer); d.append(min(depth, 0.45 * float(np.linalg.norm(outer - inner)))); up.append(n); tg.append(t)
+    g, d, up = np.array(g), np.array(d), np.array(up)
+    # lifted off the surface (CUTTER_CLEARANCE_MM), the floor still at depth d. A rounded-rectangle section,
+    # exactly `width` wide: without corner_r a section deeper than half the width came out as a circle of
+    # diameter 2d, so the default groove opened about 3 mm wide while the record said 2 mm.
+    e = CUTTER_CLEARANCE_MM
+    cutter = sweep_tube(g + e * up, np.full(len(g), width), 2 * (d + e), n_round=3, corner_r=GROOVE_CORNER_R_MM)
+    cut = boolean_difference(mesh, cutter)
+    mid = len(g) // 2
+    measured = groove_width_at(cut, g[mid], tg[mid], up[mid], d[mid])
     info = {"depth_mm": [round(float(d.min()), 2), round(float(d.max()), 2)], "width_mm": width,
+            "measured_width_mm": None if measured is None else round(measured, 2),
             "start_mm_after_root": round(float(st[0] - s_root), 2),
             "end_mm_before_tip": round(float(s_tip - st[-1]), 2), "length_mm": round(float(st[-1] - st[0]), 1)}
-    return boolean_difference(mesh, cutter), info
+    return cut, info
+
+
+GROOVE_CORNER_R_MM = 0.5      # groove floor corners: a 1 mm flat floor for the 1.8 mm wire (project heuristic)
+
+
+def groove_width_at(mesh: trimesh.Trimesh, top: np.ndarray, tangent: np.ndarray, up: np.ndarray, depth: float) -> float | None:
+    """Opening width of a groove, measured on the cut mesh: from a point in the groove at half its depth
+    below `top` (the surface point it was cut at), the distance between the two walls across the baton."""
+    from .meshutil import surface_point
+    t = np.asarray(tangent, float); t = t / np.linalg.norm(t)
+    xhat = np.array([1.0, 0.0, 0.0]) - t[0] * t; xhat /= np.linalg.norm(xhat)
+    inside = np.asarray(top, float) - 0.5 * depth * np.asarray(up, float)
+    walls = []
+    for sgn in (1.0, -1.0):
+        q = _nearest_hit(mesh, inside, t, sgn * xhat)
+        if q is None:
+            return None
+        walls.append(q)
+    return float(np.linalg.norm(walls[0] - walls[1]))
+
+
+def _nearest_hit(mesh, origin, tangent, direction, reach: float = 6.0):
+    """First crossing of the section boundary along a ray from `origin` (which may sit outside the solid,
+    in the groove), in the plane perpendicular to `tangent`."""
+    from shapely.geometry import LineString, Point
+    from .meshutil import _section_polygon
+    got = _section_polygon(mesh, np.asarray(origin, float), np.asarray(tangent, float))
+    if got is None:
+        return None
+    poly, to3d, o2 = got
+    inv = np.linalg.inv(to3d)
+    d2 = trimesh.transform_points([np.asarray(origin, float) + direction], inv)[0][:2] - o2
+    d2 = d2 / np.linalg.norm(d2)
+    hit = LineString([o2, o2 + d2 * reach]).intersection(poly.boundary)
+    pts = [hit] if hit.geom_type == "Point" else [g for g in getattr(hit, "geoms", []) if g.geom_type == "Point"]
+    if not pts:
+        return None
+    near = min(pts, key=lambda q: Point(o2).distance(q))
+    return trimesh.transform_points([[near.x, near.y, 0.0]], to3d)[0]
 
 
 TUEBINGEN_VARIANTS = {
     "cleft": "Tuebingen_Standard_TPP_velopharyngeal_extension_CleftPatient.stl",
     "nocleft": "Tuebingen_Standard_TPP_velopharyngeal_extension_NoCleftPatient.stl",
 }
-TUEBINGEN_DIR = Path(__file__).resolve().parents[2] / "external" / "tuebingen_supplement" / "s001"
+TUEBINGEN_DIR = REPO_ROOT / "external" / "tuebingen_supplement" / "s001"
 TUEBINGEN_CITATION = ("Aretxabaleta M. et al., Bioengineering 2025;12(10):1063, doi:10.3390/bioengineering12101063, "
                       "supplementary file bioengineering-12-01063-s001.zip (CC BY 4.0)")
 
