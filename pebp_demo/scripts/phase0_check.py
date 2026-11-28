@@ -60,6 +60,10 @@ def main():
     g = r["final_design"]["wire_groove"]
     check("final groove span", 9.9 <= g["start_mm_after_root"] <= 10.1 and 1.5 <= g["end_mm_before_tip"] <= 2.05,
           f"{g['start_mm_after_root']} mm after root to {g['end_mm_before_tip']} mm before tip")
+    # measured on the cut plate, at half depth: the section used to be a circle of diameter 2 x depth
+    # (2.44 mm here, about 3 mm at the surface) while the record said 2 mm
+    check("final groove as wide as recorded", g.get("measured_width_mm") is not None and abs(g["measured_width_mm"] - g["width_mm"]) <= 0.05,
+          f"measured {g.get('measured_width_mm')} mm, recorded {g['width_mm']} mm, depth {g['depth_mm']} mm")
 
     tm = r["tpp_metrics"]
     el = [s["EL_mm"] for s in tm["P2"]["sections"]]
@@ -375,6 +379,21 @@ def main():
     check("QC watertight check reads the mesh as written to STL",
           pinched.is_watertight and not reloads_watertight(pinched) and reloads_watertight(a),
           f"in memory {pinched.is_watertight}, after reload {reloads_watertight(pinched)}")
+    # unpinch (applied to every boolean result) opens such a contact by 1 um, so the file reloads closed
+    from pebp.meshutil import unpinch
+    up = unpinch(pinched)
+    check("pinched mesh opened by 1 um reloads as closed solids",
+          reloads_watertight(up) and abs(up.volume - pinched.volume) < 1e-2 and float(np.abs(up.vertices - pinched.vertices).max()) <= 1.01e-3,
+          f"after reload {reloads_watertight(up)}, volume change {up.volume - pinched.volume:+.2e} mm3")
+    # mold tooling for the no-cleft case: every file it writes reloads as one closed solid. The pieces share
+    # the parting surface, and on main 3 to 4 of them (and the flex counter) came back pinched
+    run("mold", nc / "d")
+    mnc = json.loads((nc / "d" / "mold" / "mold_manifest.json").read_text(encoding="utf-8"))
+    mfiles = sorted((nc / "d" / "mold").rglob("*.stl"))
+    mbad = [f.name for f in mfiles if not ((m := trimesh.load(f)).is_watertight and m.body_count == 1)]
+    check("mold tooling files reload from STL as one closed solid",
+          mnc["validation"]["ok"] and len(mfiles) >= 9 and not mbad,
+          f"ok={mnc['validation']['ok']}, {len(mfiles) - len(mbad)}/{len(mfiles)} files" + (f", broken {mbad}" if mbad else ""))
 
     # orientation on scan-like palates (ragged rim, hole, wider than deep): scripts/orient_check.py
     sys.path.insert(0, str(ROOT / "scripts"))

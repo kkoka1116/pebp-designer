@@ -15,6 +15,8 @@ The first numbered release, and the first with downloads.
 
 ### Fixed
 
+- Mold tooling STLs (working model, counters, flex counter) that were closed in memory but not after reload, where pieces touch along the shared parting surface. Each file is now written through a 1 µm unpinch, and the mold validation checks the files exactly as written, including the flex counter and the cradle.
+- The wire groove is cut as wide as recorded (2 mm); before, it opened about 3 mm wide wherever its depth exceeded half its width.
 - On Windows, writing the airway report and other files with Greek letters or arrows failed, because Python defaulted to cp1252. Every text file is now read and written as UTF-8, and the studio reads its build steps' output as UTF-8.
 - Device STLs that were closed solids in memory but not after being written and read back. Cutters that lay exactly along a surface (the number dimples and wire groove on the flat faces of the no-cleft extension, and the tissue clip along the fitting surface) left pinched meshes. The cutters now stand 0.05 mm (dimples, groove) or 5 µm (tissue clip) off the surface, and QC checks the STL round trip for every written device.
 

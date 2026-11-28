@@ -35,7 +35,8 @@ from shapely.geometry import Polygon, LineString
 from . import record as rec_io
 from .context import rebuild, chosen_extension
 from .extension import extension_path, make_extension
-from .meshutil import solid_between, sweep_tube, path_frames, boolean_union, arclength, tip_arclength, centreline_through, manifold_boolean, extrude_clean
+from .meshutil import solid_between, sweep_tube, path_frames, boolean_union, arclength, tip_arclength, centreline_through, manifold_boolean, extrude_clean, \
+    drop_slivers, reloads_watertight, unpinch
 from .plate import tissue_clip_solid
 from .qc import qc_prototype, root_span
 
@@ -360,7 +361,7 @@ def build(case_dir: Path, mp: MoldParams | None = None, debug: dict | None = Non
     jig = _diff(jig, sweep_tube(full, np.full(len(full), 0.8), np.full(len(full), ep.thickness), n_round=3))
     jig = _diff(jig, sweep_tube(jp, np.full(len(jp), mp.wire_w + 0.1), np.full(len(jp), mp.wire_t + 0.3), n_round=2))
 
-    flex = counter
+    flex = drop_slivers(counter)       # the unsplit counter: zero-volume shells off its parting faces removed
     bodies = {"working_model": model, "counter_oral": oral, "counter_left": BL, "counter_right": BR,
               "device_master": device, "safety_wire": wire, "wire_jig": jig}
 
@@ -385,8 +386,22 @@ def build(case_dir: Path, mp: MoldParams | None = None, debug: dict | None = Non
     # the boolean engine can leave a sliver notch (about 1 mm3, under 0.5 mm deep) in a counter's outer face.
     stray = [{"mm3": round(_vol(q), 2), "on_block_wall": bool(np.any(np.isclose(q.bounds, block.bounds, atol=1e-3)))}
              for q in vbodies[1:] if _vol(q) > 0.5]
-    val = {"watertight": {k: bool(v.is_watertight) for k, v in bodies.items()},
-           "body_counts": {k: int(v.body_count) for k, v in bodies.items()},
+    # watertight as written: every piece is saved as STL in pour orientation, and a mesh can be closed in
+    # memory yet not in the file (meshutil.reloads_watertight)
+    Tm = trimesh.transformations.rotation_matrix(np.pi, [1, 0, 0]); Tm[2, 3] = zt
+
+    def as_written(name, m):
+        # STL cannot keep touching sheets apart: open them by 1 um, then drop any zero-volume shell that frees
+        mm = drop_slivers(unpinch(m)).copy()            # a copy: the pieces are still used below in the design frame
+        if name == "wire_jig":
+            mm.apply_transform(trimesh.transformations.rotation_matrix(-np.pi / 2, [0, 1, 0])); mm.apply_translation(-mm.bounds[0])
+        else:
+            mm.apply_transform(Tm)
+        return mm
+
+    written = {k: as_written(k, v) for k, v in {**bodies, "counter_onepiece_flex": flex}.items()}
+    val = {"watertight": {k: reloads_watertight(v) for k, v in written.items()},
+           "body_counts": {k: int(v.body_count) for k, v in written.items()},
            "piece_overlaps_mm3": overlaps, "device_inside_piece_mm3": intrude,
            "pins_clear_of_wire_mm3": round(_vol(_inter(pins, wire)), 3),
            "wire_inside_device_mm3": round(_vol(_diff(wire, device)), 3),
@@ -415,7 +430,7 @@ def build(case_dir: Path, mp: MoldParams | None = None, debug: dict | None = Non
     val["demold"] = demold
     # the Tübingen pre-delivery rules for a plate worn unsupervised: plate thickness, wire present and its span
     fqc = qc_prototype(device, path, ep, ctx["pp"], outline, rec["landmarks"], kind="final", reference=rec.get("standard"),
-                       wire=wire_span, root=root_span(ext, border_y, z_mid, ep.lateral_offset), support=hfb)
+                       wire=wire_span, root=root_span(ext, border_y, z_mid, ep.lateral_offset), support=hfb, as_written=True)
     val["final_qc"] = fqc
     if debug is not None:
         debug.update({k: v for k, v in locals().items() if isinstance(v, (trimesh.Trimesh, float, int, list, dict, np.ndarray))})
@@ -426,19 +441,13 @@ def build(case_dir: Path, mp: MoldParams | None = None, debug: dict | None = Non
                  and all(x["free"] for x in demold) and fqc["overall"] != "fail")
 
     # ---------------- export in pour orientation
-    Tm = trimesh.transformations.rotation_matrix(np.pi, [1, 0, 0]); Tm[2, 3] = zt
     out = case_dir / "mold"; (out / "alternatives").mkdir(parents=True, exist_ok=True)
     for old in out.glob("counter_*"):
         old.unlink()
     files = {}
-    for name, m in bodies.items():
-        mm = m.copy()
-        if name == "wire_jig":
-            mm.apply_transform(trimesh.transformations.rotation_matrix(-np.pi / 2, [0, 1, 0])); mm.apply_translation(-mm.bounds[0])
-        else:
-            mm.apply_transform(Tm)
-        mm.export(out / f"{name}.stl"); files[name] = f"{name}.stl"
-    fx = flex.copy(); fx.apply_transform(Tm); fx.export(out / "alternatives" / "counter_onepiece_flex.stl")
+    for name in bodies:
+        written[name].export(out / f"{name}.stl"); files[name] = f"{name}.stl"
+    written["counter_onepiece_flex"].export(out / "alternatives" / "counter_onepiece_flex.stl")
     files["counter_onepiece_flex"] = "alternatives/counter_onepiece_flex.stl"
     parts_pour = []
     for k in ("working_model", "counter_oral", "counter_left", "counter_right"):
@@ -447,8 +456,10 @@ def build(case_dir: Path, mp: MoldParams | None = None, debug: dict | None = Non
     cl, wc, h = 0.4, 3.0, 0.6 * (b1[2] - b0[2])
     cradle = _diff(_box([b0[0] - cl - wc, b0[1] - cl - wc, -wc], [b1[0] + cl + wc, b1[1] + cl + wc, h]),
                    _box([b0[0] - cl, b0[1] - cl, 0.0], [b1[0] + cl, b1[1] + cl, h + 1.0]))
+    cradle = unpinch(cradle)
     cradle.export(out / "cradle.stl"); files["cradle"] = "cradle.stl"
-    val["watertight"]["cradle"] = bool(cradle.is_watertight)
+    val["watertight"]["cradle"] = reloads_watertight(cradle)
+    val["ok"] = val["ok"] and val["watertight"]["cradle"]
     for old in ("counter_mold.stl", "counter_liner.stl", "counter_shell.stl", "counter_assembly.3mf"):
         (out / old).unlink(missing_ok=True)
 
