@@ -282,7 +282,7 @@ footer .wrap { padding-block:24px 36px; font-size:.88rem; color:var(--muted); di
         <li>Runs on the local computer only. The server answers this machine and nothing else, so scans never leave it.</li>
         <li>Clinical choices, such as the cleft type, are marked as clinical and stored with who entered them.</li>
         <li>STOP findings hold an approval until someone reads them and approves anyway, on the record.</li>
-        <li>On a Mac it installs as a desktop app with a starter folder of synthetic sample scans.</li>
+        <li>Downloads for Mac and Windows open it with a starter folder of synthetic sample scans.</li>
       </ul>
     </div>
   </div>
@@ -339,35 +339,33 @@ footer .wrap { padding-block:24px 36px; font-size:.88rem; color:var(--muted); di
 
 <section id="download" aria-labelledby="dl-h">
   <div class="head">
-    <p class="eyebrow">Download</p>
-    <h2 id="dl-h">Get PEBP Designer</h2>
-    <p class="prose">Free for noncommercial research and teaching (PolyForm Noncommercial 1.0.0). Python 3.12; runs on macOS, Linux and Windows. The desktop app installer is macOS only for now.</p>
+    <p class="eyebrow">Download · version 0.1.1</p>
+    <h2 id="dl-h">Get PEBP Studio</h2>
+    <p class="prose">Free for noncommercial research and teaching (PolyForm Noncommercial 1.0.0). <b>Research use only, not for clinical use.</b> The downloads include their own Python, so nothing else needs installing. They are not code-signed yet, so macOS and Windows warn the first time you open them: <a href="https://github.com/kkoka1116/pebp-designer/blob/v0.1.1/docs/INSTALL.md">the install guide</a> shows how to get past that.</p>
   </div>
   <div class="dl">
     <div>
-      <h3>PEBP Studio for Mac</h3>
-      <p>The six-step app in its own window, with sample synthetic scans and a walkthrough.</p>
-      <a class="btn solid" id="dlMac" href="https://github.com/kkoka1116/pebp-designer/archive/refs/heads/main.zip">Download PEBP Designer (.zip)</a>
-      <p>Unzip, install as under “Source”, then run:</p>
-      <pre>.venv/bin/pip install -r requirements-app.txt
-.venv/bin/python -m pebp app --install</pre>
+      <h3>Mac</h3>
+      <p>The six-step app in its own window, with synthetic sample scans and a walkthrough. Apple menu &gt; About This Mac tells you which chip you have.</p>
+      <a class="btn solid" id="dlMac" href="https://github.com/kkoka1116/pebp-designer/releases/download/v0.1.1/PEBP-Studio-0.1.1-macos-apple-silicon.zip">Apple silicon (M1 or later)</a>
+      <a class="btn" id="dlMacIntel" href="https://github.com/kkoka1116/pebp-designer/releases/download/v0.1.1/PEBP-Studio-0.1.1-macos-intel.zip">Intel processor</a>
+    </div>
+    <div>
+      <h3>Windows</h3>
+      <p>Windows 10 or 11, 64-bit. Extract the zip, keep the folder together and run <code>PEBP Studio.exe</code>. Studio opens in your browser.</p>
+      <a class="btn solid" id="dlWin" href="https://github.com/kkoka1116/pebp-designer/releases/download/v0.1.1/PEBP-Studio-0.1.1-windows-x64.zip">Windows x64</a>
+      <p>Checksums and release notes are on the <a href="https://github.com/kkoka1116/pebp-designer/releases/tag/v0.1.1">release page</a>.</p>
     </div>
     <div>
       <h3>Source and command line</h3>
-      <p>The <code>pebp</code> package, all commands, and the regression suite.</p>
+      <p>The <code>pebp</code> package, every command and the regression suite, on macOS, Linux or Windows with Python 3.12.</p>
       <a class="btn" id="dlSrc" href="https://github.com/kkoka1116/pebp-designer">View the code on GitHub</a>
 <pre>cd pebp_demo
 python3.12 -m venv .venv
 .venv/bin/pip install -r requirements.txt
+.venv/bin/python -m pebp synth  --out out/demo --preset prs
+.venv/bin/python -m pebp design out/demo/scan.stl --out out/demo
 .venv/bin/python -m pebp studio</pre>
-    </div>
-    <div>
-      <h3>Try it on a synthetic case</h3>
-      <p>No scan needed: make a synthetic palate, design it and open the viewer.</p>
-<pre>pebp synth  --out out/demo --preset prs
-pebp design out/demo/scan.stl --out out/demo
-pebp mold   out/demo
-pebp viewer out/demo</pre>
     </div>
   </div>
 </section>
