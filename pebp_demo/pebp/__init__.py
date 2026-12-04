@@ -7,4 +7,4 @@ Coordinate frame used throughout (after orientation):
   Occlusal plane is z = 0, fitted through the alveolar ridge crest.
 Units: millimetres.
 """
-__version__ = "0.1.0"
+__version__ = "0.1.1"

@@ -38,7 +38,7 @@ from . import fitting as fit
 from .extension import (ExtensionParams, engrave_number, prototype_set, cut_wire_groove, make_extension,
                         tuebingen_params, resolve_mode)
 from .landmarks import find_landmarks
-from .meshutil import boolean_union, boolean_difference, arclength
+from .meshutil import boolean_union, boolean_difference, arclength, simplify_for_export
 from .plate import PlateParams, design_base_plate, tissue_clip_solid
 from .qc import qc_prototype, lineage_checks, arm_length, tip_point, overall, root_span
 from .synthetic import MaxillaParams, build_maxilla, random_rigid, prs_published
@@ -60,6 +60,10 @@ def cmd_synth(a):
                           cleft_half_width_end=(12.69 + 2.31 * a.sd) / 2.0)
     else:
         p = MaxillaParams(asymmetry=a.asym, cleft=not a.no_cleft, seed=a.seed)
+    if getattr(a, "vault_height", None) is not None:
+        p.vault_height = a.vault_height
+    if getattr(a, "vault_width", None) is not None:
+        p.vault_width = a.vault_width
     mesh, truth = build_maxilla(p)
     if a.unoriented:
         mesh, T = random_rigid(mesh, seed=a.seed)
@@ -85,6 +89,7 @@ def _build_one(g: dict, ep: ExtensionParams, number: int, mode: str, kind: str, 
         mesh = engrave_number(mesh, path, number, ep, g["border_y"])
     if groove and path is not None:
         mesh, wire = cut_wire_groove(mesh, path, ep, g["border_y"])
+    mesh = simplify_for_export(mesh)   # sub-micron triangle fans fold when written to STL (see meshutil)
     qc = qc_prototype(mesh, path, ep, g["pp"], g["outline"], g["lm_json"], kind=kind, reference=reference, wire=wire,
                       root=root_span(ext, g["border_y"], g["z_mid"], ep.lateral_offset), support=g["hfb"], as_written=True)
     tip = tip_point(mesh, path) if path is not None else np.array(info["tip"])
@@ -1034,6 +1039,11 @@ def main(argv=None):
     s.add_argument("--preset", choices=["default", "prs"], default="default",
                    help="prs: published neonatal Robin-sequence palate morphology (Willershausen 2024)")
     s.add_argument("--sd", type=float, default=0.0, help="with --preset prs: shift the published means by this many SDs")
+    s.add_argument("--vault-height", type=float, default=None,
+                   help="mm palate vault above the ridge crest (default 6; healthy term infants 9.2 +- 1.3 mm, "
+                        "Klingel et al. 2017, doi 10.1371/journal.pone.0182728)")
+    s.add_argument("--vault-width", type=float, default=None,
+                   help="mm inside the ridge over which the vault rises (default 9; larger = more domed)")
     s.set_defaults(fn=cmd_synth)
 
     d = sub.add_parser("design", help="scan -> base plate + 3 prototypes (+ final with wire groove)")

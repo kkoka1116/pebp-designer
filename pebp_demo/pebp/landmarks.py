@@ -636,6 +636,26 @@ def find_holes(hf: "HeightField", region: Polygon, tol: float = 1.0, min_area: f
     return out
 
 
+CLEFT_DOME_CAP_MM = 2.5   # project heuristic: the carried-in vault may rise at most this far above the lateral top
+
+
+def _vault_reference(lateral: np.ndarray, yc: float, x: np.ndarray) -> np.ndarray:
+    """Smooth vault height at x for the band at yc, from the lateral palate's upper envelope (see find_landmarks)."""
+    band = lateral[np.abs(lateral[:, 1] - yc) <= 2.0]
+    if len(band) < 20:
+        return np.full(len(x), -np.inf)
+    top = float(np.percentile(band[:, 2], 98))
+    bins = np.floor(band[:, 0]).astype(int)
+    ux = np.unique(bins)
+    env = np.array([[b + 0.5, np.percentile(band[bins == b, 2], 98)] for b in ux if (bins == b).sum() >= 3])
+    ref = np.full(len(x), top)
+    if len(env) >= 4 and (env[:, 0] < 0).any() and (env[:, 0] > 0).any():
+        c2, c1, c0 = np.polyfit(env[:, 0], env[:, 1], 2)
+        if c2 < 0:   # a dome: carry it in to the midline
+            ref = np.clip(c0 + c1 * x + c2 * x ** 2, top, top + CLEFT_DOME_CAP_MM)
+    return ref
+
+
 def find_landmarks(mesh: trimesh.Trimesh, cleft_rise_threshold: float = 2.0) -> tuple[trimesh.Trimesh, Landmarks, HeightField]:
     om, T, dbg = orient(mesh)
     v = om.vertices
@@ -662,7 +682,19 @@ def find_landmarks(mesh: trimesh.Trimesh, cleft_rise_threshold: float = 2.0) -> 
     pal = v[inside]
     lateral = pal[np.abs(pal[:, 0]) > 8.0]
     vault_ref = np.percentile(lateral[:, 2], 98) if len(lateral) else np.percentile(pal[:, 2], 90)
-    thresh = vault_ref + cleft_rise_threshold
+    # The reference is a smooth vault under each 1 mm band front to back, never below the whole-palate value.
+    # A single whole-palate value read the middle of deep, domed vaults (9-11 mm) as a raised cleft: the anterior
+    # palate pulls the 98th percentile down, and a dome rises on toward the midline past |x| = 8 mm.
+    # Published: healthy term infants' palatal depth 9.2 +- 1.3 mm (Klingel et al. 2017, PLoS One 12:e0182728,
+    # doi 10.1371/journal.pone.0182728). The method is a project heuristic: per band, the upper envelope of the
+    # lateral palate (|x| > 8, within +-2 mm in y) is fitted with a parabola and carried in to the midline, capped
+    # at CLEFT_DOME_CAP_MM over the band's lateral top so a steep fit cannot hide a cleft.
+    ref_pt = np.full(len(pal), float(vault_ref))
+    if len(lateral) >= 50:
+        for y0 in np.arange(np.floor(pal[:, 1].min()), pal[:, 1].max() + 1.0, 1.0):
+            sel = (pal[:, 1] >= y0) & (pal[:, 1] < y0 + 1.0)
+            ref_pt[sel] = np.maximum(vault_ref, _vault_reference(lateral, y0 + 0.5, pal[sel, 0]))
+    thresh = ref_pt + cleft_rise_threshold
     cleft_pts = pal[pal[:, 2] > thresh]
     cleft_present = len(cleft_pts) > 30
     margin_z = float(vault_ref)

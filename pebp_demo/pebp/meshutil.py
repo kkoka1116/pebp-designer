@@ -146,6 +146,31 @@ def path_frames(path: np.ndarray):
     return tang, nv
 
 
+def sweep_tube_split(path: np.ndarray, width: float, thickness: float, n_round: int = 5) -> list:
+    """Constant-section sweep_tube, cut into pieces at bends tighter than half the section's thickness.
+
+    Across such a bend the rings of one sweep cross each other, so the tube is self-intersecting and so is
+    any boolean made with it (the stock wire jig's hook). Each piece runs straight on for one thickness past
+    its cut, so the pieces overlap there and their union covers the outside of the bend. Union the result."""
+    path = np.asarray(path, dtype=float)
+    d = np.diff(path, axis=0); L = np.linalg.norm(d, axis=1); u = d / np.maximum(L, 1e-12)[:, None]
+    ang = np.arccos(np.clip((u[1:] * u[:-1]).sum(axis=1), -1.0, 1.0))
+    r = 0.5 * (L[1:] + L[:-1]) / np.maximum(ang, 1e-9)
+    cuts = [i + 1 for i in np.flatnonzero(r < 0.5 * thickness)]
+    bounds = [0] + cuts + [len(path) - 1]
+    pieces = []
+    for a, b in zip(bounds[:-1], bounds[1:]):
+        seg = path[a:b + 1]
+        if len(seg) < 2:
+            continue
+        if b < len(path) - 1:
+            t = seg[-1] - seg[-2]; seg = np.vstack([seg, seg[-1] + thickness * t / np.linalg.norm(t)])
+        if a > 0:
+            t = seg[1] - seg[0]; seg = np.vstack([seg[0] - thickness * t / np.linalg.norm(t), seg])
+        pieces.append(sweep_tube(seg, np.full(len(seg), width), np.full(len(seg), thickness), n_round=n_round))
+    return pieces
+
+
 def sweep_tube(path: np.ndarray, widths: np.ndarray, thicknesses: np.ndarray,
                n_round: int = 5, round_tip_mm: float = 0.0, corner_r: float | None = None) -> trimesh.Trimesh:
     """Sweep a rounded-rectangle cross-section along a 3D path.
@@ -254,6 +279,13 @@ def extrude_clean(poly: Polygon, height: float) -> trimesh.Trimesh:
 # Either is many times the float32 spacing at these coordinates (about 2e-6 mm at 20 mm).
 CUTTER_CLEARANCE_MM = 0.05
 TISSUE_CLIP_CLEARANCE_MM = 0.005
+# The mold's parting surface runs this far below the tissue surface S (into the plate) instead of on it. The plate's
+# fitting surface and S are the same height field sampled on two different grids, so they cross each other by a few
+# µm all over the plate; a boolean between two such near-coincident sheets leaves folded slivers (self-intersecting
+# triangles, up to 13 µm deep on the synthetic case). Sunk 50 µm, the parting surface lies inside the plate wherever
+# the plate is, so the plate's own fitting surface forms the model's face and nothing changes in the cavity; beside
+# the plate the parting line moves 50 µm, below what a printer resolves.
+PARTING_SINK_MM = 0.05
 
 
 def reloads_watertight(mesh: trimesh.Trimesh) -> bool:
@@ -297,8 +329,12 @@ def manifold_boolean(op: str, meshes) -> trimesh.Trimesh:
     meshes = list(meshes)
     if not all(m.is_volume for m in meshes):
         raise ValueError("Not all meshes are volumes!")
-    ms = [m3.Manifold(mesh=m3.Mesh(vert_properties=np.array(m.vertices, dtype=np.float32, order="C"),
-                                   tri_verts=np.array(m.faces, dtype=np.uint32, order="C"))) for m in meshes]
+    # float64 in and out: at float32 the engine's tolerance is about 4 µm, and where a result face meets another at
+    # a corner (a sloping parting surface against the plate's vertical rim) its edge collapses leave folded
+    # triangles a few µm deep that cross their neighbours (self-intersections a slicer may trip on). At float64 the
+    # tolerance is about 3e-11 mm and the same booleans come out clean.
+    ms = [m3.Manifold(mesh=m3.Mesh64(vert_properties=np.array(m.vertices, dtype=np.float64, order="C"),
+                                     tri_verts=np.array(m.faces, dtype=np.uint64, order="C"))) for m in meshes]
     if op == "difference":
         r = ms[0] - (reduce(lambda a, b: a + b, ms[1:]) if len(ms) > 2 else ms[1])
     elif op == "union":
@@ -307,8 +343,8 @@ def manifold_boolean(op: str, meshes) -> trimesh.Trimesh:
         r = reduce(lambda a, b: a ^ b, ms)
     else:
         raise ValueError(op)
-    o = r.to_mesh()
-    return trimesh.Trimesh(vertices=o.vert_properties, faces=o.tri_verts, process=False)
+    o = r.to_mesh64()
+    return trimesh.Trimesh(vertices=o.vert_properties, faces=o.tri_verts.astype(np.int64), process=False)
 
 
 UNPINCH_MM = 1e-3
@@ -358,6 +394,26 @@ def unpinch(mesh: trimesh.Trimesh, eps: float = UNPINCH_MM) -> trimesh.Trimesh:
     ok = ln > 0
     v[dup[ok]] += eps * d[ok] / ln[ok, None]
     return trimesh.Trimesh(vertices=v, faces=mesh.faces, process=False)
+
+
+EXPORT_SIMPLIFY_MM = 1e-4
+
+
+def simplify_for_export(mesh: trimesh.Trimesh, tol: float = EXPORT_SIMPLIFY_MM) -> trimesh.Trimesh:
+    """Collapse the sub-micron edges a float64 boolean leaves where planes nearly meet, before a part is written.
+
+    STL rounds every coordinate to float32 (about 2 µm steps at 30 mm). A fan of triangles whose edges are shorter
+    than that folds over itself when rounded (or when unpinch moves a vertex 1 µm), and a slicer sees
+    self-intersecting triangles. Manifold's own simplify removes only edges whose collapse moves the surface by less
+    than `tol` (0.1 µm), so the part does not change in any way a printer can see. Not a volume: returned as is."""
+    if not mesh.is_volume:
+        return mesh
+    import manifold3d as m3
+    r = m3.Manifold(mesh=m3.Mesh64(vert_properties=np.array(mesh.vertices, dtype=np.float64, order="C"),
+                                   tri_verts=np.array(mesh.faces, dtype=np.uint64, order="C"))).simplify(tol)
+    o = r.to_mesh64()
+    out = trimesh.Trimesh(vertices=o.vert_properties, faces=o.tri_verts.astype(np.int64), process=False)
+    return out if out.is_volume else mesh
 
 
 def boolean_union(a: trimesh.Trimesh, b: trimesh.Trimesh) -> trimesh.Trimesh:

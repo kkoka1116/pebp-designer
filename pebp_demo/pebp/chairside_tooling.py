@@ -21,7 +21,7 @@ import numpy as np
 import trimesh
 from shapely.geometry import Polygon, box as sbox
 
-from .meshutil import manifold_boolean, solid_between, sweep_tube
+from .meshutil import manifold_boolean, solid_between, sweep_tube, PARTING_SINK_MM, simplify_for_export, sweep_tube_split
 from .mold import _box, _cyl, _diff, _inter, _largest, _prism, _union, _vol, _strip_poly, demold_sweep
 
 LABEL = "project heuristic: printed tooling for the chairside research route; not printed, poured or demolded yet"
@@ -67,8 +67,9 @@ def two_piece(part, S, rect, step: float, wall: float, base_h: float, cores: lis
     sg = S(np.column_stack([gx.ravel(), gy.ravel()]))
     zt = float(sg.max() + base_h)
     zb = float(min(part.bounds[0, 2], sg.min()) - wall)
-    upper = solid_between(rect, step, S, lambda xy: np.full(len(xy), zt))
-    lower = solid_between(rect, step, lambda xy: np.full(len(xy), zb), S)
+    Sp = lambda xy: S(xy) - PARTING_SINK_MM          # inside the part, not on its fitting face (meshutil.PARTING_SINK_MM)
+    upper = solid_between(rect, step, Sp, lambda xy: np.full(len(xy), zt))
+    lower = solid_between(rect, step, lambda xy: np.full(len(xy), zb), Sp)
     block = solid_between(rect, step, lambda xy: np.full(len(xy), zb), lambda xy: np.full(len(xy), zt))
     core = _union(cores) if cores else None
     model = _diff(upper, part)
@@ -166,7 +167,7 @@ def base_tooling(ctx: dict, base, kp, cp, border_y: float, z_mid: float, binfo: 
     Tm = trimesh.transformations.rotation_matrix(np.pi, [1, 0, 0]); Tm[2, 3] = zt
     files = {}
     for name, m in {"working_model": model, "counter_oral": counter, "tunnel_core": core_m}.items():
-        mm = m.copy(); mm.apply_transform(Tm); mm.export(out / f"{name}.stl"); files[name] = f"{name}.stl"
+        mm = simplify_for_export(m).copy(); mm.apply_transform(Tm); mm.export(out / f"{name}.stl"); files[name] = f"{name}.stl"
     man = {"schema": "pebp-chairside-base-tooling/0.1", "flag": LABEL, "files": files, "features": features,
            "pmma_needed_ml": round(_vol(main) / 1000.0 * 1.3, 1),
            "assembly": ["seat the tunnel core through the counter's back wall until it stops on the window post",
@@ -247,7 +248,7 @@ def stock_baton_tooling(entry: dict, kp, cp, out: Path | None = None) -> dict:
     # bending jig: 1:1 template in the wire's plane (x = 0), groove open on the +x face; a notch marks the plate border
     pmin, pmax = wpath.min(axis=0) - 6.0, wpath.max(axis=0) + 6.0
     jig = _box([-3.0, pmin[1], pmin[2]], [0.0, pmax[1], pmax[2]])
-    jig = _diff(jig, sweep_tube(wpath, np.full(len(wpath), cp.wire_w + 0.1), np.full(len(wpath), cp.wire_t + 0.3), n_round=2))
+    jig = _diff(jig, _union(sweep_tube_split(wpath, cp.wire_w + 0.1, cp.wire_t + 0.3, n_round=2)))
     jig = _diff(jig, _box([-0.4, -0.3, pmin[2] - 1.0], [0.1, 0.3, pmax[2] + 1.0]))
     val["watertight"]["wire_jig"] = bool(jig.is_watertight)
     res = {"id": entry["id"], "code": entry["code"], "wire": winfo, "pin_stations": stations, "validation": val,
@@ -259,7 +260,7 @@ def stock_baton_tooling(entry: dict, kp, cp, out: Path | None = None) -> dict:
         out = Path(out); out.mkdir(parents=True, exist_ok=True)
         files = {"mold_left": left, "mold_right": right, "wire_jig": jig, "final_baton": cast, "safety_wire": wire}
         for k, m in files.items():
-            m.export(out / f"{k}.stl")
+            simplify_for_export(m).export(out / f"{k}.stl")
         res["files"] = {k: f"{k}.stl" for k in files}
         (out / "manifest.json").write_text(json.dumps({**res, "flag": LABEL, "kit_params": asdict(kp), "chairside_params": asdict(cp),
                                                         "frame": "attachment frame: plate border y = 0, plate mid-thickness z = 0"}, indent=2), encoding="utf-8")

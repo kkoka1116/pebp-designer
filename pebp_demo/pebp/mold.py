@@ -36,9 +36,12 @@ from . import record as rec_io
 from .context import rebuild, chosen_extension
 from .extension import extension_path, make_extension
 from .meshutil import solid_between, sweep_tube, path_frames, boolean_union, arclength, tip_arclength, centreline_through, manifold_boolean, extrude_clean, \
-    drop_slivers, reloads_watertight, unpinch
+    drop_slivers, reloads_watertight, unpinch, PARTING_SINK_MM, simplify_for_export
 from .plate import tissue_clip_solid
 from .qc import qc_prototype, root_span
+
+
+SPLIT_OFFSET_MM = 0.05    # split planes kept this far off coincident geometry: far below print resolution
 
 
 @dataclass
@@ -205,9 +208,15 @@ def build(case_dir: Path, mp: MoldParams | None = None, debug: dict | None = Non
     draft_removed = _vol(plate) - _vol(plate_c)
     notes.append(f"rim drafted to vertical walls for demolding: removed {draft_removed:.1f} mm3 "
                  f"({100 * draft_removed / _vol(plate):.1f}% of the plate) from the outward-leaning buccal edge")
-    device = boolean_union(plate_c, ext)
     if mode != "parametric":
-        device = _diff(device, tissue_clip_solid(outline, hfb))
+        # the extension is clipped to the tissue before it joins the plate, with the clip's floor sunk
+        # PARTING_SINK_MM into the plate: clipped after the union with its floor 5 µm above the fitting surface,
+        # it left a 5 µm skin of extension over the plate near the root, whose edges came out pinched and folded
+        # in the mold pieces. The plate's own fitting surface is the device's tissue side either way.
+        ext_c = _diff(ext, tissue_clip_solid(outline, hfb, clearance=-PARTING_SINK_MM))
+        device = boolean_union(plate_c, ext_c)
+    else:
+        device = boolean_union(plate_c, ext)
     x_c = float(np.mean(ext.bounds[:, 0]))
     W = float(ext.bounds[1, 0] - ext.bounds[0, 0])
 
@@ -227,8 +236,9 @@ def build(case_dir: Path, mp: MoldParams | None = None, debug: dict | None = Non
     s_grid = S(np.column_stack([gx.ravel(), gy.ravel()]))
     zt = float(s_grid.max() + mp.base)
     zb = float(min(lo[2], s_grid.min()) - mp.wall)
-    upper = solid_between(rect, mp.step, S, lambda xy: np.full(len(xy), zt))
-    lower = solid_between(rect, mp.step, lambda xy: np.full(len(xy), zb), S)
+    Sp = lambda xy: S(xy) - PARTING_SINK_MM          # parting surface: inside the plate, not on its fitting face
+    upper = solid_between(rect, mp.step, Sp, lambda xy: np.full(len(xy), zt))
+    lower = solid_between(rect, mp.step, lambda xy: np.full(len(xy), zb), Sp)
     block = solid_between(rect, mp.step, lambda xy: np.full(len(xy), zb), lambda xy: np.full(len(xy), zt))
 
     # where the extension leaves the plate
@@ -246,7 +256,7 @@ def build(case_dir: Path, mp: MoldParams | None = None, debug: dict | None = Non
     z_flat = float(max(s_post.max() + 0.5, ext_post.bounds[1, 2] + 1.0))
     if z_flat > zt - 2.0:
         zt = z_flat + 3.0
-        upper = solid_between(rect, mp.step, S, lambda xy: np.full(len(xy), zt))
+        upper = solid_between(rect, mp.step, Sp, lambda xy: np.full(len(xy), zt))
         block = solid_between(rect, mp.step, lambda xy: np.full(len(xy), zb), lambda xy: np.full(len(xy), zt))
 
     big_rect = np.array([[x0 - 4, y0 - 4], [x1 + 4, y0 - 4], [x1 + 4, y1 + 4], [x0 - 4, y1 + 4]])
@@ -317,7 +327,9 @@ def build(case_dir: Path, mp: MoldParams | None = None, debug: dict | None = Non
         counter = _diff(counter, c)
 
     # split the counter
-    boxB = _half(n_cut, P_cut)
+    # the oral/extension split runs SPLIT_OFFSET_MM in front of Q's cut plane rather than on it: on the same plane the
+    # two cuts meet the extension-half split in a line of pinched vertices, which fold once the piece is written
+    boxB = _half(n_cut, P_cut + SPLIT_OFFSET_MM * n_cut)
     boxL = _half(w, c0)
     split_note = (f"plane through the extension mid-line, normal {np.round(w, 4).tolist()} "
                   f"({np.degrees(np.arccos(min(1.0, abs(w[0])))):.2f} deg from x; mid-line planarity {planarity:.3f} mm rms)")
@@ -392,7 +404,7 @@ def build(case_dir: Path, mp: MoldParams | None = None, debug: dict | None = Non
 
     def as_written(name, m):
         # STL cannot keep touching sheets apart: open them by 1 um, then drop any zero-volume shell that frees
-        mm = drop_slivers(unpinch(m)).copy()            # a copy: the pieces are still used below in the design frame
+        mm = drop_slivers(unpinch(simplify_for_export(m))).copy()   # a copy: the pieces are still used below in the design frame
         if name == "wire_jig":
             mm.apply_transform(trimesh.transformations.rotation_matrix(-np.pi / 2, [0, 1, 0])); mm.apply_translation(-mm.bounds[0])
         else:
@@ -456,7 +468,7 @@ def build(case_dir: Path, mp: MoldParams | None = None, debug: dict | None = Non
     cl, wc, h = 0.4, 3.0, 0.6 * (b1[2] - b0[2])
     cradle = _diff(_box([b0[0] - cl - wc, b0[1] - cl - wc, -wc], [b1[0] + cl + wc, b1[1] + cl + wc, h]),
                    _box([b0[0] - cl, b0[1] - cl, 0.0], [b1[0] + cl, b1[1] + cl, h + 1.0]))
-    cradle = unpinch(cradle)
+    cradle = unpinch(simplify_for_export(cradle))
     cradle.export(out / "cradle.stl"); files["cradle"] = "cradle.stl"
     val["watertight"]["cradle"] = reloads_watertight(cradle)
     val["ok"] = val["ok"] and val["watertight"]["cradle"]

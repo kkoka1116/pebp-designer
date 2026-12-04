@@ -31,7 +31,7 @@ import numpy as np
 import trimesh
 
 from .extension import ExtensionParams, engrave_number, make_extension, tuebingen_params
-from .meshutil import manifold_boolean
+from .meshutil import manifold_boolean, simplify_for_export
 
 LABEL = ("project heuristic: modular try-in kit, untested (no print, pull-off, fracture or cleaning data); "
          "try-in under direct endoscopic supervision only, never worn")
@@ -207,7 +207,7 @@ def export_stock(out: Path, kp: KitParams) -> dict:
     for e in library(kp):
         m = baton_piece(e, kp)
         fn = f"{e['id']}_{e['code'].replace('/', '_').replace('+', 'p').replace('-', 'm')}.stl"
-        m.export(out / fn)
+        simplify_for_export(m).export(out / fn)
         rows.append({"id": e["id"], "code": e["code"], "file": fn, "watertight": bool(m.is_watertight),
                      "bodies": int(m.body_count), "volume_mm3": round(float(m.volume), 1)})
     man = {"kind": "pebp-kit-stock", "variant": kp.variant, "params": asdict(kp), "batons": rows, "flag": LABEL,
@@ -239,7 +239,7 @@ def build(case_dir: Path, kp: KitParams | None = None, stock: bool = True) -> di
     zm = zm0 - drop
     kdir = case_dir / "kit"; (kdir / "batons").mkdir(parents=True, exist_ok=True)
     base, binfo = socket_base(ctx["plate"], ctx["hfb"], ctx["outline"], by, zm, kp)
-    base.export(kdir / "base.stl")
+    simplify_for_export(base).export(kdir / "base.stl")
     g = {"plate": ctx["plate"], "hfb": ctx["hfb"], "outline": ctx["outline"], "pp": ctx["pp"],
          "lm_json": record["landmarks"], "border_y": by, "z_mid": zm}
     std = record.get("standard")
@@ -248,7 +248,7 @@ def build(case_dir: Path, kp: KitParams | None = None, stock: bool = True) -> di
     for e in library(kp):
         ep = ExtensionParams(**e["params"])
         piece = baton_piece(e, kp, by, zm)
-        piece.export(kdir / "batons" / f"{e['id']}.stl")
+        simplify_for_export(piece).export(kdir / "batons" / f"{e['id']}.stl")
         clash = float(manifold_boolean("intersection", [piece, base]).volume) if piece.is_volume and base.is_volume else None
         mono = _build_one(g, ep, 0, mode, "prototype", std)
         fn = f"kit/{e['id']}_equivalent.stl"
