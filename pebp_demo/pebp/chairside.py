@@ -31,7 +31,7 @@ import trimesh
 
 from .extension import ExtensionParams, make_extension
 from .kit import KitParams, ROOF_MARGIN, baton_piece, drop_check, library, socket_base, socket_drop, _box, _xcyl
-from .meshutil import arclength, centreline_through, drop_slivers, manifold_boolean, sweep_tube, tip_arclength
+from .meshutil import arclength, centreline_through, drop_slivers, manifold_boolean, simplify_for_export, sweep_tube, tip_arclength
 
 LABEL = ("project heuristic: chairside pick-up of a stock wired baton into the worn plate, untested "
          "(no bond, fatigue, fracture, pull-out or cleaning data); research route, not for clinical use")
@@ -189,7 +189,7 @@ def build_base(case_dir: Path, kp: KitParams | None = None, cp: ChairsideParams 
     base, pocket, binfo = final_base(ctx["plate"], ctx["hfb"], ctx["outline"], by, zm, kp, cp)
     out = case_dir / "kit" / "chairside"; out.mkdir(parents=True, exist_ok=True)
     tooling = base_tooling(ctx, base, kp, cp, by, zm, binfo, out / "base_tooling", debug=debug)
-    base.export(out / "final_base.stl")
+    simplify_for_export(base).export(out / "final_base.stl")
     sinfo = binfo["socket"]
     checks = [
         _check("base printable/castable", base.is_watertight and base.body_count == 1, f"{bool(base.is_watertight)}, {base.body_count} body", "one closed solid"),
@@ -300,7 +300,7 @@ def build(case_dir: Path, kit_id: str, kp: KitParams | None = None, cp: Chairsid
     files = {"stock_final_baton": f"{entry['id']}_final_baton.stl", "safety_wire": f"{entry['id']}_wire.stl",
              "pickup_resin": f"{entry['id']}_pickup.stl", "assembled": f"{entry['id']}_assembled.stl"}
     for k, m in {"stock_final_baton": body_wired, "safety_wire": wire, "pickup_resin": pickup, "assembled": assembled}.items():
-        m.export(out / files[k])
+        simplify_for_export(m).export(out / files[k])
     records = record.setdefault("chairside_finals", [])
     n = max([c["n"] for c in records], default=0) + 1
     fn = f"kit/chairside/{files['assembled']}"

@@ -372,6 +372,16 @@ def main():
           rnc["extension_mode"] == "tuebingen-nocleft" and not bad and len(files) == 5
           and all(q["qc"]["overall"] == "pass" for q in rnc["prototypes"] + [rnc["final_design"]]),
           f"{rnc['extension_mode']}, {len(files) - len(bad)}/{len(files)} files watertight after reload" + (f", broken {bad}" if bad else ""))
+    # deep vaults are not clefts: healthy term infants' palatal depth is 9.2 +- 1.3 mm (Klingel et al. 2017,
+    # doi 10.1371/journal.pone.0182728), so an 11 mm vault without a cleft must not read as one, and with a cleft must
+    from pebp.landmarks import find_landmarks
+    dv = OUT / "deepvault"
+    reads = {}
+    for tag, extra in (("none", ["--no-cleft"]), ("cleft", [])):
+        run("synth", "--preset", "prs", "--vault-height", 11.0, "--unoriented", "--seed", 5, "--out", dv / tag, *extra)
+        reads[tag] = find_landmarks(trimesh.load(dv / tag / "scan.stl", force="mesh"))[1].cleft_present
+    check("11 mm vault: cleft read only where there is one", not reads["none"] and reads["cleft"],
+          f"no-cleft scan read as cleft {reads['none']}, cleft scan read as cleft {reads['cleft']}")
     # and QC can see the defect: two cubes sharing an edge through duplicated vertices are watertight in
     # memory and not after an STL round trip
     a = trimesh.creation.box(extents=(1, 1, 1)); b = a.copy(); b.apply_translation((1, 1, 0))
